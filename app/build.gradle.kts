@@ -23,6 +23,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isDebuggable = true
             // ใช้ debug signing เพื่อให้ sideload ติดตั้งได้ทันทีโดยไม่ต้องสร้าง keystore ใหม่
             signingConfig = signingConfigs.getByName("debug")
         }
