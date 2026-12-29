@@ -66,14 +66,32 @@ object BlePayloadParser {
     private const val OBJ_S200 = 0x4E16
     private const val OBJ_S400 = 0x6E16
 
+    // เก็บสถานะสำหรับ Debug กรณีสแกนไม่สำเร็จ
+    var fe95PacketCount = 0
+    var lastXiaomiDebugNote = "ยังไม่พบสัญญาณ Xiaomi (fe95)"
+
+    fun resetDiagnostics() {
+        fe95PacketCount = 0
+        lastXiaomiDebugNote = "ยังไม่พบสัญญาณ Xiaomi (fe95)"
+    }
+
     fun parse(result: ScanResult, configuredDevices: List<DeviceConfig>): BleReading? {
         val record = result.scanRecord ?: return null
         val mac = result.device?.address?.uppercase(Locale.US) ?: ""
         val matchedConfig = configuredDevices.find { it.mac.equals(mac, ignoreCase = true) }
 
+        // เช็ก Xiaomi S200 / S400 โดยไม่ยึดติดกับ MAC โฆษณาภายนอก (รองรับ MAC Randomization)
         val fe95Data = record.getServiceData(UUID_MI_BEACON)
-        if (fe95Data != null && matchedConfig?.bindKey != null) {
-            decodeXiaomiScale(fe95Data, matchedConfig)?.let { return it }
+        if (fe95Data != null) {
+            fe95PacketCount++
+            val xiaomiConfigs = configuredDevices.filter { !it.bindKey.isNullOrBlank() }
+            if (xiaomiConfigs.isEmpty()) {
+                lastXiaomiDebugNote = "เจอสัญญาณ fe95 แต่ไม่มี bindkey ใน devices.json"
+            } else {
+                for (cfg in xiaomiConfigs) {
+                    decodeXiaomiScale(fe95Data, cfg)?.let { return it }
+                }
+            }
         }
 
         val v2Data = record.getServiceData(UUID_MI_SCALE_V2)
@@ -103,21 +121,34 @@ object BlePayloadParser {
     private fun decodeXiaomiScale(data: ByteArray, config: DeviceConfig): BleReading? {
         if (data.size < 5) return null
         val keyBytes = hexToBytes(config.bindKey ?: return null)
-        if (keyBytes.size != 16) return null
+        if (keyBytes.size != 16) {
+            lastXiaomiDebugNote = "bindkey ยาว ${keyBytes.size} ไบต์ (ต้อง 16 ไบต์)"
+            return null
+        }
 
         val control = ((data[1].toInt() and 0xFF) shl 8) or (data[0].toInt() and 0xFF)
-        if ((control and 0x48) != 0x48 || (control shr 12) < 4) return null
+        if ((control and 0x48) != 0x48 || (control shr 12) < 4) {
+            lastXiaomiDebugNote = "พบ fe95 อื่น (ctrl=0x${control.toString(16)})"
+            return null
+        }
 
         var start = 5
         var macBytes = hexToBytes(config.mac.replace(":", ""))
-        if (macBytes.size != 6) return null
+        if (macBytes.size != 6) {
+            lastXiaomiDebugNote = "รูปแบบ MAC ใน JSON ไม่ถูกต้อง (${config.mac})"
+            return null
+        }
 
         if ((control and 0x10) != 0) {
             if (data.size < 11) return null
             macBytes = data.copyOfRange(5, 11).reversedArray()
             start = 11
             val configMac = hexToBytes(config.mac.replace(":", ""))
-            if (!macBytes.contentEquals(configMac)) return null
+            if (!macBytes.contentEquals(configMac)) {
+                val pktMacStr = macBytes.joinToString(":") { "%02X".format(it) }
+                lastXiaomiDebugNote = "MAC ในแพ็กเก็ต ($pktMacStr) ไม่ตรงกับ JSON (${config.mac})"
+                return null
+            }
         }
 
         if ((control and 0x20) != 0 && data.size > start) {
@@ -134,7 +165,12 @@ object BlePayloadParser {
         val tag = data.copyOfRange(data.size - 4, data.size)
         val aad = byteArrayOf(0x11)
 
-        val plain = Aes128Ccm.decrypt(keyBytes, nonce, cipherText, tag, aad) ?: return null
+        val plain = Aes128Ccm.decrypt(keyBytes, nonce, cipherText, tag, aad)
+        if (plain == null) {
+            lastXiaomiDebugNote = "เจอเครื่องชั่ง S400 แต่ถอดรหัสไม่ผ่าน (bindkey ผิด)"
+            return null
+        }
+        lastXiaomiDebugNote = "ถอดรหัส S400 สำเร็จ กำลังรอค่าน้ำหนักเสถียร"
 
         var index = 0
         while (index + 3 <= plain.size) {

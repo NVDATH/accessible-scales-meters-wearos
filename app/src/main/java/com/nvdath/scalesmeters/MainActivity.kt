@@ -11,6 +11,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -60,14 +64,42 @@ fun ScalesMetersScreen() {
     var isScanning by remember { mutableStateOf(false) }
     var autoCloseJob by remember { mutableStateOf<Job?>(null) }
     var repeatJob by remember { mutableStateOf<Job?>(null) }
+    var timeoutJob by remember { mutableStateOf<Job?>(null) }
 
     // เก็บข้อมูลล่าสุดสำหรับโหมดอ่านต่อเนื่อง (ตาชั่งครัว / เทอร์โมมิเตอร์)
     var latestContinuousReading by remember { mutableStateOf<BleReading?>(null) }
     var lastPacketTimeMs by remember { mutableLongStateOf(0L) }
     var lastAnnouncedBodyId by remember { mutableStateOf("") }
+    var totalBlePackets by remember { mutableIntStateOf(0) }
+
+    // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกน ป้องกันนาฬิกาหลับกลางคัน
+    DisposableEffect(isScanning) {
+        val window = (context as? Activity)?.window
+        if (isScanning) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val bluetoothAdapter = remember {
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    }
+
+    fun vibrateSuccess() {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(VibrationEffect.createOneShot(250L, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {
+        }
     }
 
     fun speakOut(message: String, autoCloseAfter: Boolean = false) {
@@ -77,7 +109,7 @@ fun ScalesMetersScreen() {
         autoCloseJob?.cancel()
         if (autoCloseAfter) {
             autoCloseJob = coroutineScope.launch {
-                delay(8000L)
+                delay(12000L)
                 (context as? Activity)?.finish()
             }
         }
@@ -87,10 +119,11 @@ fun ScalesMetersScreen() {
         object : ScanCallback() {
             @SuppressLint("MissingPermission")
             override fun onScanResult(callbackType: Int, result: ScanResult) {
+                totalBlePackets++
                 val reading = BlePayloadParser.parse(result, configuredDevices) ?: return
 
                 if (reading.kind == DeviceKind.BODY) {
-                    // โหมดตาชั่งน้ำหนักตัว: รอจนค่าเสถียรและไม่ซ้ำกับค่าเดิม แล้วพูดครั้งเดียว + ปิดแอป
+                    // โหมดตาชั่งน้ำหนักตัว: รอจนค่าเสถียรและไม่ซ้ำกับค่าเดิม -> สั่น + พูด + แสดงบนจอ 12 วิแล้วปิดแอป
                     if (reading.stable) {
                         val id = reading.measurementId.ifEmpty { "${reading.value}_${reading.unit}" }
                         if (id != lastAnnouncedBodyId) {
@@ -98,6 +131,8 @@ fun ScalesMetersScreen() {
                             bluetoothAdapter?.bluetoothLeScanner?.stopScan(this)
                             isScanning = false
                             repeatJob?.cancel()
+                            timeoutJob?.cancel()
+                            vibrateSuccess()
                             speakOut(reading.toSpeechText(), autoCloseAfter = true)
                         }
                     }
@@ -109,6 +144,7 @@ fun ScalesMetersScreen() {
                     statusText = reading.toSpeechText()
 
                     if (isFirstPacket) {
+                        timeoutJob?.cancel()
                         view.announceForAccessibility(reading.toSpeechText())
                     }
                 }
@@ -126,6 +162,7 @@ fun ScalesMetersScreen() {
             isScanning = false
         }
         repeatJob?.cancel()
+        timeoutJob?.cancel()
     }
 
     @SuppressLint("MissingPermission")
@@ -140,6 +177,8 @@ fun ScalesMetersScreen() {
         autoCloseJob?.cancel()
         latestContinuousReading = null
         lastAnnouncedBodyId = ""
+        totalBlePackets = 0
+        BlePayloadParser.resetDiagnostics()
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -147,9 +186,9 @@ fun ScalesMetersScreen() {
 
         isScanning = true
         val initialMsg = if (configuredDevices.isNotEmpty()) {
-            "กำลังรอรับค่าจากอุปกรณ์..."
+            "โหลดตั้งค่า ${configuredDevices.size} เครื่อง กำลังสแกน..."
         } else {
-            "กำลังสแกนเครื่องชั่งและมิเตอร์..."
+            "ไม่พบไฟล์ตั้งค่า กำลังสแกนทั่วไป..."
         }
         speakOut(initialMsg)
 
@@ -167,11 +206,21 @@ fun ScalesMetersScreen() {
             }
         }
 
+        // จับเวลา 60 วินาที หากยังอ่านค่าไม่ได้ให้หยุดสแกนและแจ้งรายงาน Debug บนหน้าจอ
+        timeoutJob = coroutineScope.launch {
+            delay(60000L)
+            if (isScanning && latestContinuousReading == null) {
+                stopBleScan()
+                val report = "หมดเวลา 60 วิ | ตั้งค่า: ${configuredDevices.size} | BLE รวม: $totalBlePackets | ${BlePayloadParser.lastXiaomiDebugNote}"
+                speakOut(report, autoCloseAfter = false)
+            }
+        }
+
         try {
             scanner.startScan(null, settings, scanCallback)
         } catch (e: Exception) {
             isScanning = false
-            speakOut("เริ่มสแกนไม่สำเร็จ แตะหน้าจอเพื่อลองใหม่")
+            speakOut("เริ่มสแกนไม่สำเร็จ: ${e.message}")
         }
     }
 
