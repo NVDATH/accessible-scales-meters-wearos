@@ -1,0 +1,55 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.nvdath.scalesmeters"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.nvdath.scalesmeters"
+        minSdk = 30 // Wear OS 3.0+ (Xiaomi Watch 2 ใช้ Wear OS 3.5/4)
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+
+        // สร้าง Universal APK รองรับทั้ง 32-bit (Watch 2) และ 64-bit (Android Mobile)
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            // ใช้ debug signing เพื่อให้ sideload ติดตั้งได้ทันทีโดยไม่ต้องสร้าง keystore ใหม่
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.8"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.activity:activity-compose:1.8.2")
+    
+    // Wear OS Compose
+    implementation("androidx.wear.compose:compose-material:1.3.0")
+    implementation("androidx.wear.compose:compose-foundation:1.3.0")
+    
+    // Wear OS Complication (สำหรับวางปุ่มลัดบนหน้าปัดนาฬิกา)
+    implementation("androidx.wear.watchface:watchface-complications-data-source-ktx:1.2.1")
+}
