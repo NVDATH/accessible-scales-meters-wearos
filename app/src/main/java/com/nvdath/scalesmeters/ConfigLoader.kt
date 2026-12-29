@@ -16,14 +16,18 @@ object ConfigLoader {
     private const val CONFIG_FILENAME = "devices.json"
 
     fun loadDevices(context: Context): List<DeviceConfig> {
-        // 1. Primary Path: /sdcard/Android/data/com.nvdath.scalesmeters/files/devices.json (ไม่ต้องขอ Permission เพิ่ม)
-        val primaryFile = File(context.getExternalFilesDir(null), CONFIG_FILENAME)
+        // 1. Internal App Storage: /data/data/com.nvdath.scalesmeters/files/devices.json (เสถียรสุดสำหรับ adb run-as)
+        val internalFile = File(context.filesDir, CONFIG_FILENAME)
+
+        // 2. External App Storage: /sdcard/Android/data/com.nvdath.scalesmeters/files/devices.json
+        val externalFile = File(context.getExternalFilesDir(null), CONFIG_FILENAME)
         
-        // 2. Fallback Path: /sdcard/devices.json
+        // 3. Fallback Path: /sdcard/devices.json
         val fallbackFile = File(Environment.getExternalStorageDirectory(), CONFIG_FILENAME)
 
         val targetFile = when {
-            primaryFile.exists() && primaryFile.canRead() -> primaryFile
+            internalFile.exists() && internalFile.canRead() -> internalFile
+            externalFile.exists() && externalFile.canRead() -> externalFile
             fallbackFile.exists() && fallbackFile.canRead() -> fallbackFile
             else -> null
         } ?: return emptyList()
