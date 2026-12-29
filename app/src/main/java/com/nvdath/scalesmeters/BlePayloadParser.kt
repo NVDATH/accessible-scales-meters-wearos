@@ -2,6 +2,7 @@ package com.nvdath.scalesmeters
 
 import android.bluetooth.le.ScanResult
 import android.os.ParcelUuid
+import android.util.Base64
 import java.util.Locale
 
 enum class DeviceKind {
@@ -76,51 +77,56 @@ object BlePayloadParser {
     }
 
     fun parse(result: ScanResult, configuredDevices: List<DeviceConfig>): BleReading? {
-        val record = result.scanRecord ?: return null
-        val mac = result.device?.address?.uppercase(Locale.US) ?: ""
-        val matchedConfig = configuredDevices.find { it.mac.equals(mac, ignoreCase = true) }
+        return try {
+            val record = result.scanRecord ?: return null
+            val mac = result.device?.address?.uppercase(Locale.US) ?: ""
+            val matchedConfig = configuredDevices.find { it.mac.equals(mac, ignoreCase = true) }
 
-        // เช็ก Xiaomi S200 / S400 โดยไม่ยึดติดกับ MAC โฆษณาภายนอก (รองรับ MAC Randomization)
-        val fe95Data = record.getServiceData(UUID_MI_BEACON)
-        if (fe95Data != null) {
-            fe95PacketCount++
-            val xiaomiConfigs = configuredDevices.filter { !it.bindKey.isNullOrBlank() }
-            if (xiaomiConfigs.isEmpty()) {
-                lastXiaomiDebugNote = "เจอสัญญาณ fe95 แต่ไม่มี bindkey ใน devices.json"
-            } else {
-                for (cfg in xiaomiConfigs) {
-                    decodeXiaomiScale(fe95Data, cfg)?.let { return it }
+            // เช็ก Xiaomi S200 / S400 โดยไม่ยึดติดกับ MAC โฆษณาภายนอก (รองรับ MAC Randomization)
+            val fe95Data = record.getServiceData(UUID_MI_BEACON)
+            if (fe95Data != null) {
+                fe95PacketCount++
+                val xiaomiConfigs = configuredDevices.filter { !it.bindKey.isNullOrBlank() }
+                if (xiaomiConfigs.isEmpty()) {
+                    lastXiaomiDebugNote = "เจอสัญญาณ fe95 แต่ไม่มี bindkey ใน devices.json"
+                } else {
+                    for (cfg in xiaomiConfigs) {
+                        decodeXiaomiScale(fe95Data, cfg)?.let { return it }
+                    }
                 }
             }
-        }
 
-        val v2Data = record.getServiceData(UUID_MI_SCALE_V2)
-        if (v2Data != null) {
-            decodeMiScaleV2(v2Data, matchedConfig?.name ?: "Mi Scale")?.let { return it }
-        }
-        val v1Data = record.getServiceData(UUID_MI_SCALE_V1)
-        if (v1Data != null) {
-            decodeMiScaleV1(v1Data, matchedConfig?.name ?: "Mi Scale")?.let { return it }
-        }
-
-        val reflexData = record.getManufacturerSpecificData(COMPANY_REFLEX)
-        if (reflexData != null) {
-            decodeReflex500g(reflexData, matchedConfig?.name ?: "ReFleX 500g")?.let { return it }
-        }
-
-        for (companyId in listOf(0x0000, 0x0001)) {
-            val ibbqData = record.getManufacturerSpecificData(companyId)
-            if (ibbqData != null && ibbqData.size == 12) {
-                decodeIbbq2(ibbqData, mac, matchedConfig)?.let { return it }
+            val v2Data = record.getServiceData(UUID_MI_SCALE_V2)
+            if (v2Data != null) {
+                decodeMiScaleV2(v2Data, matchedConfig?.name ?: "Mi Scale")?.let { return it }
             }
-        }
+            val v1Data = record.getServiceData(UUID_MI_SCALE_V1)
+            if (v1Data != null) {
+                decodeMiScaleV1(v1Data, matchedConfig?.name ?: "Mi Scale")?.let { return it }
+            }
 
-        return null
+            val reflexData = record.getManufacturerSpecificData(COMPANY_REFLEX)
+            if (reflexData != null) {
+                decodeReflex500g(reflexData, matchedConfig?.name ?: "ReFleX 500g")?.let { return it }
+            }
+
+            for (companyId in listOf(0x0000, 0x0001)) {
+                val ibbqData = record.getManufacturerSpecificData(companyId)
+                if (ibbqData != null && ibbqData.size == 12) {
+                    decodeIbbq2(ibbqData, mac, matchedConfig)?.let { return it }
+                }
+            }
+
+            null
+        } catch (e: Exception) {
+            lastXiaomiDebugNote = "Parser Error: ${e.javaClass.simpleName} (${e.message})"
+            null
+        }
     }
 
     private fun decodeXiaomiScale(data: ByteArray, config: DeviceConfig): BleReading? {
         if (data.size < 5) return null
-        val keyBytes = hexToBytes(config.bindKey ?: return null)
+        val keyBytes = parseBindKey(config.bindKey ?: return null)
         if (keyBytes.size != 16) {
             lastXiaomiDebugNote = "bindkey ยาว ${keyBytes.size} ไบต์ (ต้อง 16 ไบต์)"
             return null
@@ -313,6 +319,18 @@ object BlePayloadParser {
             stable = connected.isNotEmpty(),
             probes = probes
         )
+    }
+
+    private fun parseBindKey(rawKey: String): ByteArray {
+        val clean = rawKey.trim()
+        if (clean.length == 32 && clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return hexToBytes(clean)
+        }
+        return try {
+            Base64.decode(clean, Base64.DEFAULT)
+        } catch (_: Exception) {
+            ByteArray(0)
+        }
     }
 
     private fun hexToBytes(hex: String): ByteArray {
