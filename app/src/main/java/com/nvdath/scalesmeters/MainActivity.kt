@@ -80,6 +80,7 @@ fun ScalesMetersScreen() {
     var totalBlePackets by remember { mutableIntStateOf(0) }
     var activeGatt by remember { mutableStateOf<BluetoothGatt?>(null) }
     var isConnectingGatt by remember { mutableStateOf(false) }
+    var activeGattProfile by remember { mutableStateOf("") }
     val pendingNotifyChars = remember { ArrayDeque<BluetoothGattCharacteristic>() }
 
     // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกนหรือเชื่อมต่อเครื่องวัดระยะ ป้องกันนาฬิกาหลับกลางคัน
@@ -130,7 +131,12 @@ fun ScalesMetersScreen() {
         val nextChar = pendingNotifyChars.removeFirstOrNull()
         if (nextChar == null) {
             vibrateSuccess()
-            speakOut("พร้อมวัดระยะ")
+            val readyMsg = if (activeGattProfile.equals("yuwellYhw6", ignoreCase = true)) {
+                "พร้อมวัดอุณหภูมิ"
+            } else {
+                "พร้อมวัดระยะ"
+            }
+            speakOut(readyMsg)
             return
         }
         val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -176,6 +182,16 @@ fun ScalesMetersScreen() {
                 if (status != BluetoothGatt.GATT_SUCCESS) return
 
                 pendingNotifyChars.clear()
+
+                // หากเป็นเครื่องวัดไข้ Yuwell YHW-6 ให้เจาะจงเปิดรับเฉพาะ 0x2A1C ใต้ 0x1809 ทันทีเพื่อความเร็วสูงสุด
+                val htService = gatt.getService(UUID.fromString("00001809-0000-1000-8000-00805f9b34fb"))
+                val tempChar = htService?.getCharacteristic(UUID.fromString("00002a1c-0000-1000-8000-00805f9b34fb"))
+                if (tempChar != null) {
+                    pendingNotifyChars.addLast(tempChar)
+                    subscribeNextCharacteristic(gatt)
+                    return
+                }
+
                 for (srv in gatt.services) {
                     for (ch in srv.characteristics) {
                         val canNotify = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
@@ -199,17 +215,27 @@ fun ScalesMetersScreen() {
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                 @Suppress("DEPRECATION")
                 val bytes = characteristic.value ?: return
-                val reading = BlePayloadParser.parseMileseeyM130Notification(bytes, "Mileseey M130") ?: return
+                val uuidStr = characteristic.uuid.toString().lowercase()
+                val reading = if (uuidStr.startsWith("00002a1c") || activeGattProfile.equals("yuwellYhw6", ignoreCase = true)) {
+                    BlePayloadParser.parseYuwellYhw6Notification(bytes, "Yuwell YHW-6")
+                } else {
+                    BlePayloadParser.parseMileseeyM130Notification(bytes, "Mileseey M130")
+                } ?: return
+
                 if (reading.value > 0.0) {
-                    vibrateSuccess()
                     speakOut(reading.toSpeechText(), autoCloseAfter = false)
                 }
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-                val reading = BlePayloadParser.parseMileseeyM130Notification(value, "Mileseey M130") ?: return
+                val uuidStr = characteristic.uuid.toString().lowercase()
+                val reading = if (uuidStr.startsWith("00002a1c") || activeGattProfile.equals("yuwellYhw6", ignoreCase = true)) {
+                    BlePayloadParser.parseYuwellYhw6Notification(value, "Yuwell YHW-6")
+                } else {
+                    BlePayloadParser.parseMileseeyM130Notification(value, "Mileseey M130")
+                } ?: return
+
                 if (reading.value > 0.0) {
-                    vibrateSuccess()
                     speakOut(reading.toSpeechText(), autoCloseAfter = false)
                 }
             }
@@ -223,13 +249,24 @@ fun ScalesMetersScreen() {
                 totalBlePackets++
                 val mac = result.device?.address?.uppercase()?.trim() ?: ""
                 val advName = result.scanRecord?.deviceName ?: result.device?.name ?: ""
-                val matchedM130 = configuredDevices.find {
-                    it.mac == mac && it.profile.equals("mileseeyM130", ignoreCase = true)
+                val hasHealthThermometerUuid = result.scanRecord?.serviceUuids?.any {
+                    it.uuid.toString().lowercase().startsWith("00001809")
+                } == true
+
+                val matchedGattDevice = configuredDevices.find {
+                    it.mac.uppercase().trim() == mac &&
+                    (it.profile.equals("mileseeyM130", ignoreCase = true) ||
+                     it.profile.equals("yuwellYhw6", ignoreCase = true))
                 }
 
-                if (matchedM130 != null || advName.equals("M130", ignoreCase = true)) {
+                val isYuwellByUuid = hasHealthThermometerUuid || advName.contains("Yuwell", ignoreCase = true)
+                val isM130ByName = advName.equals("M130", ignoreCase = true)
+
+                if (matchedGattDevice != null || isYuwellByUuid || isM130ByName) {
                     if (!isConnectingGatt && activeGatt == null) {
                         isConnectingGatt = true
+                        activeGattProfile = matchedGattDevice?.profile
+                            ?: if (isYuwellByUuid) "yuwellYhw6" else "mileseeyM130"
                         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(this) } catch (_: Exception) {}
                         isScanning = false
                         activeGatt = result.device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)

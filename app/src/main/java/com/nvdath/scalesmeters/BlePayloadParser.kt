@@ -50,19 +50,31 @@ data class BleReading(
                 }
                 if (validProbes.isNotEmpty()) {
                     validProbes.joinToString(" ")
+                } else if (deviceName.contains("YHW", ignoreCase = true)) {
+                    val exactVal = String.format(Locale.US, "%.2f", value)
+                    val unitThai = if (unit.equals("F", ignoreCase = true)) "องศาฟาเรนไฮต์" else "องศาเซลเซียส"
+                    "$exactVal $unitThai"
                 } else {
                     "$formattedValue องศาเซลเซียส"
                 }
             }
             DeviceKind.DISTANCE -> {
-                val unitThai = when (unit.lowercase()) {
-                    "m" -> "เมตร"
-                    "mm" -> "มิลลิเมตร"
-                    "ft" -> "ฟุต"
-                    "in" -> "นิ้ว"
-                    else -> unit
+                if (unit.startsWith("ft_in:")) {
+                    unit.removePrefix("ft_in:")
+                } else {
+                    val unitThai = when (unit.lowercase()) {
+                        "m" -> "เมตร"
+                        "mm" -> "มิลลิเมตร"
+                        "ft" -> "ฟุต"
+                        "in" -> "นิ้ว"
+                        "m2", "m²" -> "ตารางเมตร"
+                        "ft2", "ft²", "sq.ft" -> "ตารางฟุต"
+                        "m3", "m³" -> "ลูกบาศก์เมตร"
+                        "ft3", "ft³", "cu.ft" -> "ลูกบาศก์ฟุต"
+                        else -> unit
+                    }
+                    "$formattedValue $unitThai"
                 }
-                "$formattedValue $unitThai"
             }
         }
     }
@@ -78,8 +90,25 @@ object BlePayloadParser {
         val cleanBytes = data.takeWhile { it != 0.toByte() }.toByteArray()
         val ascii = String(cleanBytes, Charsets.UTF_8).trim()
 
-        // จับคู่ตัวเลขทศนิยมหรือจำนวนเต็มตามด้วยหน่วย (m, ft, in, mm)
-        val match = Regex("""^([+-]?\d+(?:\.\d+)?)\s*(m|ft|in|mm)$""", RegexOption.IGNORE_CASE).find(ascii)
+        // 1. กรณีหน่วยผสม ฟุต+นิ้ว (เช่น 5'11.5" หรือ 5'11")
+        val ftInMatch = Regex("""^(\d+)\s*'\s*(\d+(?:\.\d+)?)\s*"?$""").find(ascii)
+        if (ftInMatch != null) {
+            val feet = ftInMatch.groupValues[1].toDoubleOrNull() ?: 0.0
+            val inches = ftInMatch.groupValues[2].toDoubleOrNull() ?: 0.0
+            val totalInches = (feet * 12.0) + inches
+            val speechPhrase = "${ftInMatch.groupValues[1]} ฟุต ${ftInMatch.groupValues[2]} นิ้ว"
+            return BleReading(
+                deviceName = deviceName,
+                kind = DeviceKind.DISTANCE,
+                value = totalInches.coerceAtLeast(0.001),
+                unit = "ft_in:$speechPhrase",
+                stable = true,
+                measurementId = "$ascii ($hexRaw)"
+            )
+        }
+
+        // 2. กรณีตัวเลขเดี่ยวตามด้วยหน่วยมาตรฐาน พื้นที่ หรือปริมาตร (m, ft, in, mm, m2, m², ft2, m3 ฯลฯ)
+        val match = Regex("""^([+-]?\d+(?:\.\d+)?)\s*(m2|m²|ft2|ft²|sq\.ft|m3|m³|cu\.ft|m|ft|in|mm)$""", RegexOption.IGNORE_CASE).find(ascii)
         if (match != null) {
             val numVal = match.groupValues[1].toDoubleOrNull()
             val unitStr = match.groupValues[2].lowercase()
@@ -100,6 +129,33 @@ object BlePayloadParser {
             kind = DeviceKind.DISTANCE,
             value = 0.0,
             unit = "ข้อมูลดิบ $ascii",
+            stable = true,
+            measurementId = hexRaw
+        )
+    }
+
+    fun parseYuwellYhw6Notification(data: ByteArray, deviceName: String): BleReading? {
+        if (data.size < 4) return null
+
+        // Flag bit 0: 0 = Celsius (°C), 1 = Fahrenheit (°F)
+        val flags = data[0].toInt() and 0xFF
+        val isFahrenheit = (flags and 0x01) != 0
+
+        // อ่าน 3 bytes (ตำแหน่ง 1..3) แบบ Signed 24-bit Little-endian
+        val b1 = data[1].toInt() and 0xFF
+        val b2 = data[2].toInt() and 0xFF
+        val b3 = data[3].toInt()
+        val rawMantissa = (b3 shl 16) or (b2 shl 8) or b1
+
+        val tempValue = rawMantissa / 100.0
+        val unitStr = if (isFahrenheit) "F" else "C"
+        val hexRaw = data.joinToString(" ") { "%02X".format(it) }
+
+        return BleReading(
+            deviceName = deviceName,
+            kind = DeviceKind.THERMOMETER,
+            value = tempValue,
+            unit = unitStr,
             stable = true,
             measurementId = hexRaw
         )
