@@ -82,14 +82,6 @@ fun ScalesMetersScreen() {
     var isConnectingGatt by remember { mutableStateOf(false) }
     val pendingNotifyChars = remember { ArrayDeque<BluetoothGattCharacteristic>() }
 
-    fun writeM130Log(line: String) {
-        try {
-            val f = java.io.File(context.filesDir, "m130_debug.log")
-            val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
-            f.appendText("[$ts] $line\n")
-        } catch (_: Exception) {}
-    }
-
     // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกนหรือเชื่อมต่อเครื่องวัดระยะ ป้องกันนาฬิกาหลับกลางคัน
     DisposableEffect(isScanning, activeGatt, isConnectingGatt) {
         val window = (context as? Activity)?.window
@@ -137,9 +129,8 @@ fun ScalesMetersScreen() {
     fun subscribeNextCharacteristic(gatt: BluetoothGatt) {
         val nextChar = pendingNotifyChars.removeFirstOrNull()
         if (nextChar == null) {
-            writeM130Log("Subscribed all notify/indicate characteristics.")
             vibrateSuccess()
-            speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
+            speakOut("พร้อมวัดระยะ")
             return
         }
         val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -151,7 +142,6 @@ fun ScalesMetersScreen() {
             } else {
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             }
-            writeM130Log("Writing CCCD for ${nextChar.uuid} (props=${nextChar.properties})")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeDescriptor(desc, enableVal)
             } else {
@@ -161,7 +151,6 @@ fun ScalesMetersScreen() {
                 gatt.writeDescriptor(desc)
             }
         } else {
-            writeM130Log("No CCCD for ${nextChar.uuid}, moving next")
             subscribeNextCharacteristic(gatt)
         }
     }
@@ -173,26 +162,22 @@ fun ScalesMetersScreen() {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     isConnectingGatt = false
                     timeoutJob?.cancel()
-                    speakOut("เชื่อมต่อเครื่องวัดระยะแล้ว")
                     gatt.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     isConnectingGatt = false
                     activeGatt = null
                     try { gatt.close() } catch (_: Exception) {}
-                    speakOut("เครื่องวัดระยะตัดการเชื่อมต่อ")
+                    speakOut("ตัดการเชื่อมต่อ")
                 }
             }
 
             @SuppressLint("MissingPermission")
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                writeM130Log("onServicesDiscovered status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) return
 
                 pendingNotifyChars.clear()
                 for (srv in gatt.services) {
-                    writeM130Log("Service: ${srv.uuid}")
                     for (ch in srv.characteristics) {
-                        writeM130Log("  Char: ${ch.uuid} props=${ch.properties}")
                         val canNotify = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
                                         (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
                         if (canNotify) {
@@ -201,15 +186,12 @@ fun ScalesMetersScreen() {
                     }
                 }
 
-                if (pendingNotifyChars.isEmpty()) {
-                    speakOut("ไม่พบช่องทางรับค่าแจ้งเตือน")
-                    return
+                if (pendingNotifyChars.isNotEmpty()) {
+                    subscribeNextCharacteristic(gatt)
                 }
-                subscribeNextCharacteristic(gatt)
             }
 
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                writeM130Log("onDescriptorWrite ${descriptor.characteristic.uuid} status=$status")
                 subscribeNextCharacteristic(gatt)
             }
 
@@ -217,21 +199,19 @@ fun ScalesMetersScreen() {
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                 @Suppress("DEPRECATION")
                 val bytes = characteristic.value ?: return
-                val hex = bytes.joinToString(" ") { "%02X".format(it) }
-                writeM130Log("NOTIFY [old] ${characteristic.uuid} -> Hex: $hex | Bytes: ${bytes.toList()}")
                 val reading = BlePayloadParser.parseMileseeyM130Notification(bytes, "Mileseey M130") ?: return
-                vibrateSuccess()
-                val speech = if (reading.value > 0.0) reading.toSpeechText() else "รับข้อมูลดิบแล้ว"
-                speakOut(speech, autoCloseAfter = false)
+                if (reading.value > 0.0) {
+                    vibrateSuccess()
+                    speakOut(reading.toSpeechText(), autoCloseAfter = false)
+                }
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-                val hex = value.joinToString(" ") { "%02X".format(it) }
-                writeM130Log("NOTIFY [new] ${characteristic.uuid} -> Hex: $hex | Bytes: ${value.toList()}")
                 val reading = BlePayloadParser.parseMileseeyM130Notification(value, "Mileseey M130") ?: return
-                vibrateSuccess()
-                val speech = if (reading.value > 0.0) reading.toSpeechText() else "รับข้อมูลดิบแล้ว"
-                speakOut(speech, autoCloseAfter = false)
+                if (reading.value > 0.0) {
+                    vibrateSuccess()
+                    speakOut(reading.toSpeechText(), autoCloseAfter = false)
+                }
             }
         }
     }
@@ -252,7 +232,6 @@ fun ScalesMetersScreen() {
                         isConnectingGatt = true
                         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(this) } catch (_: Exception) {}
                         isScanning = false
-                        speakOut("พบเครื่องวัดระยะ กำลังเชื่อมต่อ")
                         activeGatt = result.device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
                     }
                     return

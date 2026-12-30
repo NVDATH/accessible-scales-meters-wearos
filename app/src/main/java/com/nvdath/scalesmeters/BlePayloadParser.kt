@@ -55,9 +55,11 @@ data class BleReading(
                 }
             }
             DeviceKind.DISTANCE -> {
-                val unitThai = when (unit) {
+                val unitThai = when (unit.lowercase()) {
                     "m" -> "เมตร"
                     "mm" -> "มิลลิเมตร"
+                    "ft" -> "ฟุต"
+                    "in" -> "นิ้ว"
                     else -> unit
                 }
                 "$formattedValue $unitThai"
@@ -72,47 +74,23 @@ object BlePayloadParser {
         if (data.isEmpty()) return null
         val hexRaw = data.joinToString(" ") { "%02X".format(it) }
 
-        if (data.size >= 6 && (data[0].toInt() and 0xFF) == 0xAA) {
-            val mmPos2 = ((data[2].toInt() and 0xFF) shl 24) or
-                         ((data[3].toInt() and 0xFF) shl 16) or
-                         ((data[4].toInt() and 0xFF) shl 8) or
-                         (data[5].toInt() and 0xFF)
+        // ตัด byte 0x00 (\u0000) และช่องว่างหัวท้ายออก (เช่น "5.948ft\r\n\u0000" -> "5.948ft")
+        val cleanBytes = data.takeWhile { it != 0.toByte() }.toByteArray()
+        val ascii = String(cleanBytes, Charsets.UTF_8).trim()
 
-            val mmPos1 = ((data[1].toInt() and 0xFF) shl 24) or
-                         ((data[2].toInt() and 0xFF) shl 16) or
-                         ((data[3].toInt() and 0xFF) shl 8) or
-                         (data[4].toInt() and 0xFF)
-
-            val validMm = when {
-                mmPos2 in 1..100_000 -> mmPos2
-                mmPos1 in 1..100_000 -> mmPos1
-                else -> null
-            }
-
-            if (validMm != null) {
-                return BleReading(
-                    deviceName = deviceName,
-                    kind = DeviceKind.DISTANCE,
-                    value = validMm / 1000.0,
-                    unit = "m",
-                    stable = true,
-                    measurementId = hexRaw
-                )
-            }
-        }
-
-        val ascii = String(data, Charsets.UTF_8).trim()
-        val match = Regex("""(\d+\.\d+)\s*m""", RegexOption.IGNORE_CASE).find(ascii)
+        // จับคู่ตัวเลขทศนิยมหรือจำนวนเต็มตามด้วยหน่วย (m, ft, in, mm)
+        val match = Regex("""^([+-]?\d+(?:\.\d+)?)\s*(m|ft|in|mm)$""", RegexOption.IGNORE_CASE).find(ascii)
         if (match != null) {
-            val meters = match.groupValues[1].toDoubleOrNull()
-            if (meters != null) {
+            val numVal = match.groupValues[1].toDoubleOrNull()
+            val unitStr = match.groupValues[2].lowercase()
+            if (numVal != null) {
                 return BleReading(
                     deviceName = deviceName,
                     kind = DeviceKind.DISTANCE,
-                    value = meters,
-                    unit = "m",
+                    value = numVal,
+                    unit = unitStr,
                     stable = true,
-                    measurementId = hexRaw
+                    measurementId = "$ascii ($hexRaw)"
                 )
             }
         }
@@ -121,7 +99,7 @@ object BlePayloadParser {
             deviceName = deviceName,
             kind = DeviceKind.DISTANCE,
             value = 0.0,
-            unit = "ข้อมูลดิบ $hexRaw",
+            unit = "ข้อมูลดิบ $ascii",
             stable = true,
             measurementId = hexRaw
         )
