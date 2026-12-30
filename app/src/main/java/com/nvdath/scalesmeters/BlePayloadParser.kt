@@ -8,7 +8,8 @@ import java.util.Locale
 enum class DeviceKind {
     BODY,
     KITCHEN,
-    THERMOMETER
+    THERMOMETER,
+    DISTANCE
 }
 
 data class BleReading(
@@ -53,11 +54,78 @@ data class BleReading(
                     "$formattedValue องศาเซลเซียส"
                 }
             }
+            DeviceKind.DISTANCE -> {
+                val unitThai = when (unit) {
+                    "m" -> "เมตร"
+                    "mm" -> "มิลลิเมตร"
+                    else -> unit
+                }
+                "$formattedValue $unitThai"
+            }
         }
     }
 }
 
 object BlePayloadParser {
+
+    fun parseMileseeyM130Notification(data: ByteArray, deviceName: String): BleReading? {
+        if (data.isEmpty()) return null
+        val hexRaw = data.joinToString(" ") { "%02X".format(it) }
+
+        if (data.size >= 6 && (data[0].toInt() and 0xFF) == 0xAA) {
+            val mmPos2 = ((data[2].toInt() and 0xFF) shl 24) or
+                         ((data[3].toInt() and 0xFF) shl 16) or
+                         ((data[4].toInt() and 0xFF) shl 8) or
+                         (data[5].toInt() and 0xFF)
+
+            val mmPos1 = ((data[1].toInt() and 0xFF) shl 24) or
+                         ((data[2].toInt() and 0xFF) shl 16) or
+                         ((data[3].toInt() and 0xFF) shl 8) or
+                         (data[4].toInt() and 0xFF)
+
+            val validMm = when {
+                mmPos2 in 1..100_000 -> mmPos2
+                mmPos1 in 1..100_000 -> mmPos1
+                else -> null
+            }
+
+            if (validMm != null) {
+                return BleReading(
+                    deviceName = deviceName,
+                    kind = DeviceKind.DISTANCE,
+                    value = validMm / 1000.0,
+                    unit = "m",
+                    stable = true,
+                    measurementId = hexRaw
+                )
+            }
+        }
+
+        val ascii = String(data, Charsets.UTF_8).trim()
+        val match = Regex("""(\d+\.\d+)\s*m""", RegexOption.IGNORE_CASE).find(ascii)
+        if (match != null) {
+            val meters = match.groupValues[1].toDoubleOrNull()
+            if (meters != null) {
+                return BleReading(
+                    deviceName = deviceName,
+                    kind = DeviceKind.DISTANCE,
+                    value = meters,
+                    unit = "m",
+                    stable = true,
+                    measurementId = hexRaw
+                )
+            }
+        }
+
+        return BleReading(
+            deviceName = deviceName,
+            kind = DeviceKind.DISTANCE,
+            value = 0.0,
+            unit = "ข้อมูลดิบ $hexRaw",
+            stable = true,
+            measurementId = hexRaw
+        )
+    }
 
     private val UUID_MI_BEACON = ParcelUuid.fromString("0000fe95-0000-1000-8000-00805f9b34fb")
     private val UUID_MI_SCALE_V1 = ParcelUuid.fromString("0000181d-0000-1000-8000-00805f9b34fb")

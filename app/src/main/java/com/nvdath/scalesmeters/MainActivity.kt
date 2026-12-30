@@ -3,10 +3,17 @@ package com.nvdath.scalesmeters
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import java.util.UUID
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -71,6 +78,8 @@ fun ScalesMetersScreen() {
     var lastPacketTimeMs by remember { mutableLongStateOf(0L) }
     var lastAnnouncedBodyId by remember { mutableStateOf("") }
     var totalBlePackets by remember { mutableIntStateOf(0) }
+    var activeGatt by remember { mutableStateOf<BluetoothGatt?>(null) }
+    var isConnectingGatt by remember { mutableStateOf(false) }
 
     // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกน ป้องกันนาฬิกาหลับกลางคัน
     DisposableEffect(isScanning) {
@@ -115,11 +124,97 @@ fun ScalesMetersScreen() {
         }
     }
 
+    val gattCallback = remember {
+        object : BluetoothGattCallback() {
+            @SuppressLint("MissingPermission")
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    isConnectingGatt = false
+                    timeoutJob?.cancel()
+                    speakOut("เชื่อมต่อเครื่องวัดระยะแล้ว")
+                    gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    isConnectingGatt = false
+                    activeGatt = null
+                    try { gatt.close() } catch (_: Exception) {}
+                    speakOut("เครื่องวัดระยะตัดการเชื่อมต่อ")
+                }
+            }
+
+            @SuppressLint("MissingPermission")
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return
+                val ffb0 = UUID.fromString("0000ffb0-0000-1000-8000-00805f9b34fb")
+                val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+                val service = gatt.getService(ffb0) ?: return
+
+                val notifyChar = service.characteristics.firstOrNull { char ->
+                    (char.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                    (char.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                } ?: return
+
+                gatt.setCharacteristicNotification(notifyChar, true)
+                val desc = notifyChar.getDescriptor(cccd)
+                if (desc != null) {
+                    val enableVal = if ((notifyChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                    } else {
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(desc, enableVal)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        desc.value = enableVal
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(desc)
+                    }
+                }
+                vibrateSuccess()
+                speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                @Suppress("DEPRECATION")
+                val bytes = characteristic.value ?: return
+                val reading = BlePayloadParser.parseMileseeyM130Notification(bytes, "Mileseey M130") ?: return
+                vibrateSuccess()
+                val speech = if (reading.value > 0.0) reading.toSpeechText() else reading.unit
+                speakOut(speech, autoCloseAfter = false)
+            }
+
+            override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+                val reading = BlePayloadParser.parseMileseeyM130Notification(value, "Mileseey M130") ?: return
+                vibrateSuccess()
+                val speech = if (reading.value > 0.0) reading.toSpeechText() else reading.unit
+                speakOut(speech, autoCloseAfter = false)
+            }
+        }
+    }
+
     val scanCallback = remember {
         object : ScanCallback() {
             @SuppressLint("MissingPermission")
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 totalBlePackets++
+                val mac = result.device?.address?.uppercase()?.trim() ?: ""
+                val advName = result.scanRecord?.deviceName ?: result.device?.name ?: ""
+                val matchedM130 = configuredDevices.find {
+                    it.mac == mac && it.profile.equals("mileseeyM130", ignoreCase = true)
+                }
+
+                if (matchedM130 != null || advName.equals("M130", ignoreCase = true)) {
+                    if (!isConnectingGatt && activeGatt == null) {
+                        isConnectingGatt = true
+                        try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(this) } catch (_: Exception) {}
+                        isScanning = false
+                        speakOut("พบเครื่องวัดระยะ กำลังเชื่อมต่อ")
+                        activeGatt = result.device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                    }
+                    return
+                }
+
                 val reading = BlePayloadParser.parse(result, configuredDevices) ?: return
 
                 if (reading.kind == DeviceKind.BODY) {
@@ -161,6 +256,12 @@ fun ScalesMetersScreen() {
             }
             isScanning = false
         }
+        isConnectingGatt = false
+        try {
+            activeGatt?.disconnect()
+            activeGatt?.close()
+        } catch (_: Exception) {}
+        activeGatt = null
         repeatJob?.cancel()
         timeoutJob?.cancel()
     }
