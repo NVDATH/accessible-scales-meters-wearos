@@ -80,11 +80,53 @@ fun ScalesMetersScreen() {
     var totalBlePackets by remember { mutableIntStateOf(0) }
     var activeGatt by remember { mutableStateOf<BluetoothGatt?>(null) }
     var isConnectingGatt by remember { mutableStateOf(false) }
+    val pendingNotifyChars = remember { ArrayDeque<BluetoothGattCharacteristic>() }
 
-    // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกน ป้องกันนาฬิกาหลับกลางคัน
-    DisposableEffect(isScanning) {
+    fun writeM130Log(line: String) {
+        try {
+            val f = java.io.File(context.filesDir, "m130_debug.log")
+            val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+            f.appendText("[$ts] $line\n")
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    fun subscribeNextCharacteristic(gatt: BluetoothGatt) {
+        val nextChar = pendingNotifyChars.removeFirstOrNull()
+        if (nextChar == null) {
+            writeM130Log("Subscribed all notify/indicate characteristics.")
+            vibrateSuccess()
+            speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
+            return
+        }
+        val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        gatt.setCharacteristicNotification(nextChar, true)
+        val desc = nextChar.getDescriptor(cccd)
+        if (desc != null) {
+            val enableVal = if ((nextChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            }
+            writeM130Log("Writing CCCD for ${nextChar.uuid} (props=${nextChar.properties})")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(desc, enableVal)
+            } else {
+                @Suppress("DEPRECATION")
+                desc.value = enableVal
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(desc)
+            }
+        } else {
+            writeM130Log("No CCCD for ${nextChar.uuid}, moving next")
+            subscribeNextCharacteristic(gatt)
+        }
+    }
+
+    // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกนหรือเชื่อมต่อเครื่องวัดระยะ ป้องกันนาฬิกาหลับกลางคัน
+    DisposableEffect(isScanning, activeGatt, isConnectingGatt) {
         val window = (context as? Activity)?.window
-        if (isScanning) {
+        if (isScanning || activeGatt != null || isConnectingGatt) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -143,51 +185,52 @@ fun ScalesMetersScreen() {
 
             @SuppressLint("MissingPermission")
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                writeM130Log("onServicesDiscovered status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) return
-                val ffb0 = UUID.fromString("0000ffb0-0000-1000-8000-00805f9b34fb")
-                val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-                val service = gatt.getService(ffb0) ?: return
 
-                val notifyChar = service.characteristics.firstOrNull { char ->
-                    (char.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
-                    (char.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-                } ?: return
-
-                gatt.setCharacteristicNotification(notifyChar, true)
-                val desc = notifyChar.getDescriptor(cccd)
-                if (desc != null) {
-                    val enableVal = if ((notifyChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
-                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                    } else {
-                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeDescriptor(desc, enableVal)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        desc.value = enableVal
-                        @Suppress("DEPRECATION")
-                        gatt.writeDescriptor(desc)
+                pendingNotifyChars.clear()
+                for (srv in gatt.services) {
+                    writeM130Log("Service: ${srv.uuid}")
+                    for (ch in srv.characteristics) {
+                        writeM130Log("  Char: ${ch.uuid} props=${ch.properties}")
+                        val canNotify = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                                        (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                        if (canNotify) {
+                            pendingNotifyChars.addLast(ch)
+                        }
                     }
                 }
-                vibrateSuccess()
-                speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
+
+                if (pendingNotifyChars.isEmpty()) {
+                    speakOut("ไม่พบช่องทางรับค่าแจ้งเตือน")
+                    return
+                }
+                subscribeNextCharacteristic(gatt)
+            }
+
+            override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                writeM130Log("onDescriptorWrite ${descriptor.characteristic.uuid} status=$status")
+                subscribeNextCharacteristic(gatt)
             }
 
             @Deprecated("Deprecated in Java")
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                 @Suppress("DEPRECATION")
                 val bytes = characteristic.value ?: return
+                val hex = bytes.joinToString(" ") { "%02X".format(it) }
+                writeM130Log("NOTIFY [old] ${characteristic.uuid} -> Hex: $hex | Bytes: ${bytes.toList()}")
                 val reading = BlePayloadParser.parseMileseeyM130Notification(bytes, "Mileseey M130") ?: return
                 vibrateSuccess()
-                val speech = if (reading.value > 0.0) reading.toSpeechText() else reading.unit
+                val speech = if (reading.value > 0.0) reading.toSpeechText() else "รับข้อมูลดิบแล้ว"
                 speakOut(speech, autoCloseAfter = false)
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+                val hex = value.joinToString(" ") { "%02X".format(it) }
+                writeM130Log("NOTIFY [new] ${characteristic.uuid} -> Hex: $hex | Bytes: ${value.toList()}")
                 val reading = BlePayloadParser.parseMileseeyM130Notification(value, "Mileseey M130") ?: return
                 vibrateSuccess()
-                val speech = if (reading.value > 0.0) reading.toSpeechText() else reading.unit
+                val speech = if (reading.value > 0.0) reading.toSpeechText() else "รับข้อมูลดิบแล้ว"
                 speakOut(speech, autoCloseAfter = false)
             }
         }
