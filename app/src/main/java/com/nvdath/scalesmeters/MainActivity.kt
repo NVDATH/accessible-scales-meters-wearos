@@ -90,39 +90,6 @@ fun ScalesMetersScreen() {
         } catch (_: Exception) {}
     }
 
-    @SuppressLint("MissingPermission")
-    fun subscribeNextCharacteristic(gatt: BluetoothGatt) {
-        val nextChar = pendingNotifyChars.removeFirstOrNull()
-        if (nextChar == null) {
-            writeM130Log("Subscribed all notify/indicate characteristics.")
-            vibrateSuccess()
-            speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
-            return
-        }
-        val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        gatt.setCharacteristicNotification(nextChar, true)
-        val desc = nextChar.getDescriptor(cccd)
-        if (desc != null) {
-            val enableVal = if ((nextChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
-                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-            } else {
-                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            }
-            writeM130Log("Writing CCCD for ${nextChar.uuid} (props=${nextChar.properties})")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(desc, enableVal)
-            } else {
-                @Suppress("DEPRECATION")
-                desc.value = enableVal
-                @Suppress("DEPRECATION")
-                gatt.writeDescriptor(desc)
-            }
-        } else {
-            writeM130Log("No CCCD for ${nextChar.uuid}, moving next")
-            subscribeNextCharacteristic(gatt)
-        }
-    }
-
     // เปิดหน้าจอค้างไว้ระหว่างกำลังสแกนหรือเชื่อมต่อเครื่องวัดระยะ ป้องกันนาฬิกาหลับกลางคัน
     DisposableEffect(isScanning, activeGatt, isConnectingGatt) {
         val window = (context as? Activity)?.window
@@ -163,6 +130,39 @@ fun ScalesMetersScreen() {
                 delay(12000L)
                 (context as? Activity)?.finish()
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun subscribeNextCharacteristic(gatt: BluetoothGatt) {
+        val nextChar = pendingNotifyChars.removeFirstOrNull()
+        if (nextChar == null) {
+            writeM130Log("Subscribed all notify/indicate characteristics.")
+            vibrateSuccess()
+            speakOut("พร้อมวัดระยะ กดยิงเลเซอร์ได้เลย")
+            return
+        }
+        val cccd = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        gatt.setCharacteristicNotification(nextChar, true)
+        val desc = nextChar.getDescriptor(cccd)
+        if (desc != null) {
+            val enableVal = if ((nextChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            }
+            writeM130Log("Writing CCCD for ${nextChar.uuid} (props=${nextChar.properties})")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(desc, enableVal)
+            } else {
+                @Suppress("DEPRECATION")
+                desc.value = enableVal
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(desc)
+            }
+        } else {
+            writeM130Log("No CCCD for ${nextChar.uuid}, moving next")
+            subscribeNextCharacteristic(gatt)
         }
     }
 
